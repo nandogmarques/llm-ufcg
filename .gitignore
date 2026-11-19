@@ -1,0 +1,6 @@
+LLMs-from-scratch/
+data/
+runs/
+*.pt
+*.bin
+__pycache__/
