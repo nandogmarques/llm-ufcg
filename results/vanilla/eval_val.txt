@@ -1,0 +1,3 @@
+tokens previstos: 1,578,445 | bytes: 7,899,671
+loss: 4.6659 | perplexidade: 106.26
+BPB: 1.3450
