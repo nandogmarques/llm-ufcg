@@ -21,7 +21,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from gpt import GPTModel, GPT_CONFIG, generate_text_simple
+from gpt import GPTModel, GPT_CONFIG, count_params, generate_text_simple
 
 PROMPTS = ["Nos últimos anos,", "Este trabalho tem como objetivo", "No contexto brasileiro,"]
 
@@ -42,6 +42,7 @@ def parse_args():
     ap.add_argument("--warmup_frac", type=float, default=0.05)
     ap.add_argument("--weight_decay", type=float, default=0.1)
     ap.add_argument("--grad_clip", type=float, default=1.0)
+    ap.add_argument("--aux_loss_coef", type=float, default=0.01, help="peso da loss de balanceamento do MoE")
     ap.add_argument("--ckpt_interval", type=int, default=500)
     ap.add_argument("--log_interval", type=int, default=50)
     ap.add_argument("--resume", action="store_true")
@@ -113,18 +114,25 @@ def make_optimizer(model, lr, weight_decay, fused):
 
 
 @torch.no_grad()
-def evaluate(model, val_path, context, batch_size, device, use_amp):
-    """Loss media por token na validacao inteira."""
+def evaluate(model, raw_model, val_path, context, batch_size, device, use_amp):
+    """Loss media por token na validacao inteira.
+    No MoE, tambem devolve a fracao de tokens de cada especialista (por camada) na validacao;
+    no vanilla, devolve None no lugar."""
     model.eval()
     total_loss, total_tokens = 0.0, 0
+    uso = None
     for x, y in val_batches(val_path, context, batch_size):
         x, y = x.to(device), y.to(device)
         with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
             logits = model(x)
         total_loss += F.cross_entropy(logits.float().flatten(0, 1), y.flatten(), reduction="sum").item()
         total_tokens += y.numel()
+        camadas = raw_model.expert_usage()      # [] no vanilla
+        if camadas:
+            batch_uso = torch.stack(camadas) * y.numel()          # (camadas, especialistas)
+            uso = batch_uso if uso is None else uso + batch_uso
     model.train()
-    return total_loss / total_tokens
+    return total_loss / total_tokens, (None if uso is None else uso / total_tokens)
 
 
 def save_checkpoint(path, model, optimizer, scaler, step, wall_time):
@@ -159,9 +167,11 @@ def main():
     torch.manual_seed(args.seed)
 
     cfg = dict(GPT_CONFIG)
+    cfg.update(getattr(args, "model", None) or {})   # campos do modelo no config (ex.: MoE)
     cfg["use_flash"] = not args.no_flash
     model = GPTModel(cfg).to(device)
-    n_params = sum(p.numel() for p in model.parameters())
+    n_params, n_active = count_params(model)
+    is_moe = cfg["num_experts"] > 0
 
     train_path = os.path.join(args.data_dir, "train.bin")
     val_path = os.path.join(args.data_dir, "val.bin")
@@ -172,7 +182,7 @@ def main():
     tokens_per_step = args.batch_size * cfg["context_length"]
 
     print(f"device={device} amp={use_amp} flash={cfg['use_flash']} fused={use_fused} compile={use_compile}")
-    print(f"parametros: {n_params:,} | passos: {total_steps} | warmup: {warmup} | "
+    print(f"parametros: {n_params:,} (ativos por token: {n_active:,}) | moe={is_moe} | passos: {total_steps} | warmup: {warmup} | "
           f"tokens: {total_steps * tokens_per_step:,}")
 
     optimizer = make_optimizer(model, args.peak_lr, args.weight_decay, use_fused)
@@ -208,13 +218,20 @@ def main():
     log = csv.writer(log_f)
     if not append:
         log.writerow(["step", "tokens_seen", "lr", "train_loss", "val_loss", "val_ppl",
-                      "tokens_per_s", "elapsed_s"])
+                      "tokens_per_s", "elapsed_s", "aux_loss"])
+
+    # utilizacao dos especialistas (so no MoE): uma linha por (passo, camada, especialista)
+    if is_moe:
+        uso_f = open(os.path.join(args.out_dir, "expert_usage.csv"), "a" if append else "w", newline="")
+        uso_log = csv.writer(uso_f)
+        if not append:
+            uso_log.writerow(["step", "layer", "expert", "fraction"])
 
     if is_cuda:
         torch.cuda.reset_peak_memory_stats()
     model.train()
     t_start = t_log = time.time()
-    tok_log, running, n_running = 0, 0.0, 0
+    tok_log, running, running_aux, n_running = 0, 0.0, 0.0, 0
     bench_skip, bench_t0 = 10, None   # benchmark ignora os 1os passos (compilacao)
 
     # ---------- loop de treino
@@ -228,7 +245,9 @@ def main():
 
         with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
             logits = train_model(x)
-            loss = F.cross_entropy(logits.flatten(0, 1).float(), y.flatten())
+            loss_lm = F.cross_entropy(logits.flatten(0, 1).float(), y.flatten())
+        aux = model.aux_loss()                    # loss de balanceamento (0 no vanilla)
+        loss = loss_lm + args.aux_loss_coef * aux # e o que o otimizador minimiza
 
         optimizer.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()     # fp16: escala a loss para nao zerar gradientes pequenos
@@ -237,7 +256,8 @@ def main():
         scaler.step(optimizer)
         scaler.update()
 
-        running += loss.detach()          # sem .item() aqui: evita sincronizar a GPU a cada passo
+        running += loss_lm.detach()       # sem .item() aqui: evita sincronizar a GPU a cada passo
+        running_aux += aux.detach()       # log separado: train_loss continua comparavel ao vanilla
         n_running += 1
         tok_log += tokens_per_step
         done = step + 1
@@ -254,19 +274,27 @@ def main():
             now = time.time()
             tps = tok_log / (now - t_log)
             train_loss = float(running) / n_running
-            val_loss = evaluate(train_model, val_path, cfg["context_length"],
-                                args.batch_size, device, use_amp) if is_eval else None
+            aux_mean = float(running_aux) / n_running
+            val_loss, uso = evaluate(train_model, model, val_path, cfg["context_length"],
+                                     args.batch_size, device, use_amp) if is_eval else (None, None)
+            if uso is not None:
+                for camada, fracoes in enumerate(uso.tolist()):
+                    for especialista, fracao in enumerate(fracoes):
+                        uso_log.writerow([done, camada, especialista, f"{fracao:.5f}"])
+                uso_f.flush()
             elapsed = wall_offset + (now - t_start)
             log.writerow([done, done * tokens_per_step, f"{lr:.6g}", f"{train_loss:.4f}",
                           "" if val_loss is None else f"{val_loss:.4f}",
                           "" if val_loss is None else f"{math.exp(val_loss):.2f}",
-                          f"{tps:.0f}", f"{elapsed:.1f}"])
+                          f"{tps:.0f}", f"{elapsed:.1f}", f"{aux_mean:.4f}"])
             log_f.flush()
             msg = f"passo {done}/{total_steps} | lr {lr:.2e} | train {train_loss:.3f} | {tps:,.0f} tok/s"
+            if is_moe:
+                msg += f" | aux {aux_mean:.3f}"
             if val_loss is not None:
                 msg += f" | val {val_loss:.3f} (ppl {math.exp(val_loss):.1f})"
             print(msg, flush=True)
-            running, n_running, tok_log, t_log = 0.0, 0, 0, time.time()
+            running, running_aux, n_running, tok_log, t_log = 0.0, 0.0, 0, 0, time.time()
 
         if not args.benchmark and (done % args.ckpt_interval == 0 or done == total_steps):
             save_checkpoint(ckpt_path, model, optimizer, scaler, done,
@@ -275,6 +303,8 @@ def main():
     if is_cuda:
         torch.cuda.synchronize()
     log_f.close()
+    if is_moe:
+        uso_f.close()
     wall = wall_offset + (time.time() - t_start)
     peak_mem = torch.cuda.max_memory_allocated() / 2**20 if is_cuda else None
 
@@ -291,12 +321,12 @@ def main():
     # ---------- modelo final (o SHA-256 deste arquivo vai no README)
     torch.save({"model": model.state_dict(), "cfg": cfg}, os.path.join(args.out_dir, "final.pt"))
 
-    summary = {"params_total": n_params, "params_active_per_token": n_params,
+    summary = {"params_total": n_params, "params_active_per_token": n_active,
                "tokens_trained": total_steps * tokens_per_step, "wall_time_s": wall,
                "avg_tokens_per_s": (total_steps - start_step) * tokens_per_step / (wall - wall_offset),
                "peak_mem_MiB": peak_mem}
     if not args.no_eval:
-        val_loss = evaluate(model, val_path, cfg["context_length"], args.batch_size, device, use_amp)
+        val_loss, _ = evaluate(model, model, val_path, cfg["context_length"], args.batch_size, device, use_amp)
         summary.update(val_loss=val_loss, val_ppl=math.exp(val_loss))
         meta_path = os.path.join(args.data_dir, "val.json")
         if os.path.exists(meta_path):

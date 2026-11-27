@@ -10,6 +10,10 @@ GPT_CONFIG = {
     "drop_rate": 0.1,
     "qkv_bias": False,
     "use_flash": True,       # True = FlashAttention via SDPA; False = atenção original do livro
+    # MoE (semana 2). num_experts = 0 -> FFN denso (vanilla)
+    "num_experts": 0,          # número de especialistas por camada
+    "num_experts_per_tok": 2,  # k do roteamento top-k
+    "moe_hidden_dim": 1024,    # dimensão oculta de cada especialista
 }
 
 #####################################
@@ -116,16 +120,73 @@ class GELU(nn.Module):
 
 
 class FeedForward(nn.Module):
-    def __init__(self, cfg):
+    def __init__(self, cfg, hidden_dim=None):
         super().__init__()
+        hidden_dim = hidden_dim or 4 * cfg["emb_dim"]   # vanilla: 4 * emb_dim
         self.layers = nn.Sequential(
-            nn.Linear(cfg["emb_dim"], 4 * cfg["emb_dim"]),
+            nn.Linear(cfg["emb_dim"], hidden_dim),
             GELU(),
-            nn.Linear(4 * cfg["emb_dim"], cfg["emb_dim"]),
+            nn.Linear(hidden_dim, cfg["emb_dim"]),
         )
 
     def forward(self, x):
         return self.layers(x)
+
+
+#####################################
+# Mixture of Experts (semana 2)
+#####################################
+class MoEFeedForward(nn.Module):
+    """Substitui o FeedForward por num_experts FeedForwards (especialistas) e um roteador.
+
+    Para cada token:
+      1. o roteador (gate) dá uma pontuação para cada especialista;
+      2. softmax -> probabilidades; ficam só os k maiores (top-k), renormalizados para somar 1;
+      3. o token passa só pelos k especialistas escolhidos;
+      4. a saída é a soma das saídas desses k especialistas, ponderada pelas probabilidades.
+
+    Baseado em ch04/07_moe do livro e no Qwen3 MoE. Cada especialista é o mesmo FFN do
+    vanilla (GELU), só com dimensão oculta menor, para isolar o efeito do roteamento.
+    A loss de balanceamento (que o código do livro não tem) segue o Switch Transformer.
+    """
+    def __init__(self, cfg):
+        super().__init__()
+        self.num_experts = cfg["num_experts"]
+        self.top_k = cfg["num_experts_per_tok"]
+        self.gate = nn.Linear(cfg["emb_dim"], self.num_experts, bias=False)   # roteador
+        self.experts = nn.ModuleList(
+            [FeedForward(cfg, hidden_dim=cfg["moe_hidden_dim"]) for _ in range(self.num_experts)])
+        self.aux_loss = torch.tensor(0.0)         # loss de balanceamento do último forward
+        self.tokens_per_expert = None             # fração de tokens por especialista (para análise)
+
+    def forward(self, x):
+        b, n, d = x.shape
+        x_flat = x.reshape(b * n, d)                                  # (T, d), T = b * n tokens
+
+        # 1-2) roteamento top-k
+        probs = torch.softmax(self.gate(x_flat).float(), dim=-1)      # (T, E)
+        topk_probs, topk_idx = probs.topk(self.top_k, dim=-1)         # (T, k)
+        topk_probs = topk_probs / topk_probs.sum(dim=-1, keepdim=True)
+
+        # 3-4) cada especialista processa só os tokens que o escolheram
+        out = torch.zeros_like(x_flat)
+        for e, expert in enumerate(self.experts):
+            token_idx, slot = (topk_idx == e).nonzero(as_tuple=True)  # quais tokens, em qual das k posições
+            y = expert(x_flat[token_idx])
+            peso = topk_probs[token_idx, slot].unsqueeze(-1)
+            out.index_add_(0, token_idx, (y * peso).to(out.dtype))
+
+        # Loss de balanceamento (Switch Transformer): E * soma_i f_i * P_i
+        #   f_i = fração das escolhas que foram para o especialista i (soma 1)
+        #   P_i = probabilidade média que o roteador deu ao especialista i
+        # Vale 1 quando o roteamento é uniforme e cresce quando poucos especialistas dominam.
+        escolhido = torch.zeros_like(probs).scatter_(1, topk_idx, 1.0)   # (T, E): 1 se escolhido
+        f = escolhido.mean(dim=0) / self.top_k
+        P = probs.mean(dim=0)
+        self.aux_loss = self.num_experts * (f * P).sum()
+        self.tokens_per_expert = f.detach()
+
+        return out.reshape(b, n, d)
 
 
 class TransformerBlock(nn.Module):
@@ -139,7 +200,7 @@ class TransformerBlock(nn.Module):
             dropout=cfg["drop_rate"],
             qkv_bias=cfg["qkv_bias"],
             use_flash=cfg.get("use_flash", True))
-        self.ff = FeedForward(cfg)
+        self.ff = MoEFeedForward(cfg) if cfg.get("num_experts", 0) > 0 else FeedForward(cfg)
         self.norm1 = LayerNorm(cfg["emb_dim"])
         self.norm2 = LayerNorm(cfg["emb_dim"])
         self.drop_shortcut = nn.Dropout(cfg["drop_rate"])
@@ -185,6 +246,28 @@ class GPTModel(nn.Module):
         x = self.final_norm(x)
         logits = self.out_head(x)
         return logits
+
+    def moe_layers(self):
+        return [blk.ff for blk in self.trf_blocks if isinstance(blk.ff, MoEFeedForward)]
+
+    def aux_loss(self):
+        """Soma das losses de balanceamento de todas as camadas MoE (0 no vanilla)."""
+        return sum((m.aux_loss for m in self.moe_layers()), torch.tensor(0.0))
+
+    def expert_usage(self):
+        """Lista (uma por camada MoE) com a fração de tokens de cada especialista."""
+        return [m.tokens_per_expert for m in self.moe_layers()]
+
+
+def count_params(model):
+    """Retorna (parâmetros totais, parâmetros ativos por token).
+    No MoE, cada token usa só top_k dos num_experts especialistas de cada camada."""
+    total = sum(p.numel() for p in model.parameters())
+    inativos = 0
+    for m in model.moe_layers():
+        por_especialista = sum(p.numel() for p in m.experts[0].parameters())
+        inativos += (m.num_experts - m.top_k) * por_especialista
+    return total, total - inativos
 
 
 def generate_text_simple(model, idx, max_new_tokens, context_size):
@@ -246,6 +329,57 @@ def main():
     with torch.no_grad():
         mesma_saida = torch.allclose(model(x), model_livro(x), atol=1e-4)
     print("SDPA == atenção do livro:", mesma_saida)
+
+    # ---------------- Testes do MoE ----------------
+    print("\n--- MoE ---")
+    cfg_ativos = dict(GPT_CONFIG, num_experts=8, num_experts_per_tok=2, moe_hidden_dim=512)
+    cfg_totais = dict(GPT_CONFIG, num_experts=8, num_experts_per_tok=2, moe_hidden_dim=128)
+    for nome, cfg in [("vanilla", GPT_CONFIG), ("moe_ativos", cfg_ativos), ("moe_totais", cfg_totais)]:
+        torch.manual_seed(123)
+        total, ativos = count_params(GPTModel(cfg))
+        print(f"{nome:11} totais: {total:>11,} | ativos por token: {ativos:>11,}")
+
+    # 5) Saída com o mesmo shape do FFN e máscara causal preservada
+    torch.manual_seed(123)
+    moe = GPTModel(cfg_ativos).eval()
+    with torch.no_grad():
+        saida = moe(x)
+        causal = torch.allclose(saida[:, :-1], moe(x2)[:, :-1], atol=1e-5)
+    print("shape da saída:", tuple(saida.shape), "| máscara causal OK:", causal)
+
+    # 6) Cada token vai para exatamente k especialistas, com pesos somando 1
+    camada = moe.trf_blocks[0].ff
+    h = torch.randn(4, 16, GPT_CONFIG["emb_dim"])
+    probs = torch.softmax(camada.gate(h.reshape(-1, GPT_CONFIG["emb_dim"])), dim=-1)
+    topk_probs, topk_idx = probs.topk(camada.top_k, dim=-1)
+    pesos = topk_probs / topk_probs.sum(-1, keepdim=True)
+    print("k especialistas distintos por token:", bool((topk_idx[:, 0] != topk_idx[:, 1]).all()),
+          "| pesos somam 1:", torch.allclose(pesos.sum(-1), torch.ones(len(pesos))))
+
+    # 7) Loss de balanceamento: 1 com probabilidades uniformes, maior com colapso
+    with torch.no_grad():
+        camada.gate.weight.zero_()                  # roteador sem preferência -> P uniforme
+        camada(h)
+        uniforme = camada.aux_loss.item()
+        camada.gate.weight[0] = 10.0                # especialista 0 domina -> colapso
+        camada(h.abs())
+        colapso = camada.aux_loss.item()
+    print(f"loss de balanceamento -> uniforme: {uniforme:.3f} (esperado 1) | colapso: {colapso:.3f} (> 1)")
+
+    # 8) O gradiente chega ao roteador (ele aprende)
+    torch.manual_seed(123)
+    moe = GPTModel(cfg_ativos)
+    loss = torch.nn.functional.cross_entropy(moe(x).flatten(0, 1), x.flatten()) + 0.01 * moe.aux_loss()
+    loss.backward()
+    grad = moe.trf_blocks[0].ff.gate.weight.grad
+    print("gradiente no roteador:", grad is not None and grad.abs().sum().item() > 0)
+
+    # 9) MoE com 1 especialista (top-1, mesma dimensão) == FFN denso com os mesmos pesos
+    cfg_um = dict(GPT_CONFIG, num_experts=1, num_experts_per_tok=1, moe_hidden_dim=1024)
+    denso, um = FeedForward(GPT_CONFIG), MoEFeedForward(cfg_um)
+    um.experts[0].load_state_dict(denso.state_dict())
+    with torch.no_grad():
+        print("MoE com 1 especialista == FFN denso:", torch.allclose(um(h), denso(h), atol=1e-6))
 
 
 if __name__ == "__main__":
