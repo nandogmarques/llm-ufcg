@@ -1,0 +1,9 @@
+{
+  "tokens_per_s": 108041.22590786562,
+  "peak_mem_MiB": 4715.65673828125,
+  "steps_measured": 190,
+  "amp": true,
+  "flash": true,
+  "fused": true,
+  "compile": true
+}

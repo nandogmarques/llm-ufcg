@@ -1,0 +1,11 @@
+{
+  "params_total": 11429376,
+  "params_active_per_token": 9847296,
+  "tokens_trained": 3276800,
+  "wall_time_s": 94.14041686058044,
+  "avg_tokens_per_s": 34807.57903221161,
+  "peak_mem_MiB": 4389.12255859375,
+  "val_loss": 6.3733449003122145,
+  "val_ppl": 586.0147150755807,
+  "val_bpb_aprox": 1.837226431380344
+}
