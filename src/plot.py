@@ -3,17 +3,19 @@
 Uso:
     python src/plot.py --results results --out results/figuras
 
-Estrutura esperada (cada experimento numa pasta; benchmark separado):
-    results/
-    ├── vanilla/        log.csv, summary.json, eval_val.txt (opcional)
-    ├── moe_ativos/     ...
-    └── benchmark/      bench_0_antes.json ... (ou bench_0_antes/benchmark.json)
+Os experimentos são encontrados em qualquer nível de results/ (ex.: results/semana1/vanilla,
+results/semana3/moe_ativos): toda pasta com log.csv é um experimento, exceto testes
+(teste_*) e benchmarks (bench_*, benchmark_moe). O benchmark das otimizações são as pastas
+bench_*/benchmark.json.
 
 Saídas em --out:
-    curva_<experimento>.png   loss de treino e validação de cada experimento
-    comparacao_val.png        loss de validação de todos os experimentos sobrepostas
-    benchmark.png             tokens/s e memória de pico por otimização
-    resumo.md                 tabela com as métricas de cada experimento
+    curva_<experimento>.png        loss de treino e validação de cada experimento
+    comparacao_val.png             loss de validação de todos os experimentos sobrepostas
+    benchmark.png                  tokens/s e memória de pico por otimização
+    utilizacao_<experimento>.png   (MoE) fração de tokens de cada especialista ao longo do treino
+    tipos_<experimento>.png        (MoE, se houver analise/) lift por tipo de token
+    centros_<experimento>.png      (MoE, se houver analise/) lift por sigla_centro
+    resumo.md                      tabela com as métricas de cada experimento
 """
 import argparse
 import csv
@@ -23,13 +25,14 @@ import math
 import os
 import re
 
+import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 # Paleta categórica validada (ordem fixa: a cor segue o experimento, nunca a posição)
 CORES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17"]
-ORDEM = ["vanilla", "moe_ativos", "moe_totais"]   # os demais entram depois, em ordem alfabética
+ORDEM = ["vanilla", "moe_ativos", "moe_totais", "rmsnorm_swiglu"]   # os demais entram depois, em ordem alfabética
 TEXTO, TEXTO_2, GRADE = "#1f1f1f", "#6b6b6b", "#e6e6e6"
 
 NOMES_BENCH = {
@@ -66,12 +69,18 @@ def ler_log(caminho):
     return treino, val
 
 
+def ignorada(caminho):
+    """Testes e benchmarks não são experimentos."""
+    partes = caminho.split(os.sep)
+    return any(p.startswith(("teste", "bench")) for p in partes)
+
+
 def experimentos(results):
-    """Pastas de results/ que têm log.csv (exceto benchmark), na ordem fixa."""
-    nomes = [os.path.basename(os.path.dirname(p))
-             for p in glob.glob(os.path.join(results, "*", "log.csv"))]
-    nomes = [n for n in nomes if n != "benchmark"]
-    return sorted(nomes, key=lambda n: (ORDEM.index(n) if n in ORDEM else len(ORDEM), n))
+    """{nome: pasta} de todo experimento (pasta com log.csv) em qualquer nível de results/."""
+    pastas = [os.path.dirname(p) for p in glob.glob(os.path.join(results, "**", "log.csv"), recursive=True)]
+    exps = {os.path.basename(p): p for p in pastas if not ignorada(os.path.relpath(p, results))}
+    ordem = sorted(exps, key=lambda n: (ORDEM.index(n) if n in ORDEM else len(ORDEM), n))
+    return {n: exps[n] for n in ordem}
 
 
 def rotulo_final(ax, x, y, texto, cor):
@@ -118,14 +127,11 @@ def comparacao(dados, out):
     plt.close(fig)
 
 
-def ler_benchmarks(pasta):
-    arquivos = glob.glob(os.path.join(pasta, "*.json")) + \
-        glob.glob(os.path.join(pasta, "*", "benchmark.json"))
+def ler_benchmarks(results):
+    """Benchmark das otimizações: pastas bench_*/benchmark.json em qualquer nível."""
     res = {}
-    for a in arquivos:
-        nome = os.path.basename(a)[:-5] if not a.endswith("benchmark.json") \
-            else os.path.basename(os.path.dirname(a))
-        res[nome] = json.load(open(a))
+    for a in glob.glob(os.path.join(results, "**", "bench_*", "benchmark.json"), recursive=True):
+        res[os.path.basename(os.path.dirname(a))] = json.load(open(a))
     return dict(sorted(res.items()))
 
 
@@ -154,17 +160,87 @@ def benchmark(bench, out):
     plt.close(fig)
 
 
-def resumo(results, nomes, bench, out):
+def utilizacao(nome, caminho, out):
+    """Fração de tokens de cada especialista ao longo do treino, um painel por camada.
+    Colapso aparece como linhas se afastando da referência 1/E (umas subindo, outras indo a 0)."""
+    linhas = list(csv.DictReader(open(caminho)))
+    camadas = sorted({int(l["layer"]) for l in linhas})
+    especialistas = sorted({int(l["expert"]) for l in linhas})
+    ref = 1 / len(especialistas)
+    fig, eixos = plt.subplots(1, len(camadas), figsize=(2.6 * len(camadas), 2.8), sharey=True)
+    for ax, c in zip(eixos, camadas):
+        for e in especialistas:
+            pts = sorted((int(l["step"]), float(l["fraction"])) for l in linhas
+                         if int(l["layer"]) == c and int(l["expert"]) == e)
+            ax.plot(*zip(*pts), color=CORES[0], linewidth=1.2, alpha=0.55)
+        ax.axhline(ref, color=TEXTO_2, linestyle="--", linewidth=1)
+        ax.set_title(f"camada {c}", loc="left", fontsize=10)
+        ax.set_xlabel("passo")
+    eixos[0].set_ylabel("fração dos tokens")
+    eixos[0].annotate(f"equilíbrio (1/{len(especialistas)})", (eixos[0].get_xlim()[0], ref),
+                      xytext=(4, 4), textcoords="offset points", fontsize=8, color=TEXTO_2)
+    ax_max = max(float(l["fraction"]) for l in linhas)
+    eixos[0].set_ylim(0, max(0.3, ax_max * 1.1))
+    fig.suptitle(f"Utilização dos especialistas ao longo do treino: {nome} "
+                 f"(cada linha é um especialista)", x=0.02, y=1.04, ha="left", color=TEXTO)
+    fig.savefig(os.path.join(out, f"utilizacao_{nome}.png"))
+    plt.close(fig)
+
+
+def mapa_lift(nome, caminho, coluna, prefixo, out):
+    """Mapa de calor do lift (especialista × categoria) por camada, em escala log2.
+    Azul: o especialista recebe a categoria mais que o acaso; vermelho: menos; cinza: igual."""
+    from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm
+    linhas = list(csv.DictReader(open(caminho)))
+    camadas = sorted({int(l["layer"]) for l in linhas})
+    especialistas = sorted({int(l["expert"]) for l in linhas})
+    if coluna == "tipo":
+        categorias = ["citação", "número", "pontuação", "funcional", "conteúdo"]
+    else:
+        categorias = sorted({l[coluna] for l in linhas})
+    cmap = LinearSegmentedColormap.from_list("div", ["#ec4647", "#efefef", "#257de0"])
+    cmap.set_bad("#ffffff")
+    fig, eixos = plt.subplots(1, len(camadas), figsize=(0.55 * len(categorias) * len(camadas) + 1.5, 3.4),
+                              sharey=True)
+    for ax, c in zip(eixos, camadas):
+        m = np.zeros((len(especialistas), len(categorias)))
+        com_tokens = set()
+        for l in linhas:
+            if int(l["layer"]) == c and l[coluna] in categorias:
+                m[especialistas.index(int(l["expert"])), categorias.index(l[coluna])] = float(l["lift"])
+                com_tokens.add(int(l["expert"]))
+        log = np.log2(np.clip(m, 1 / 8, 8))
+        for e in especialistas:                 # especialista sem nenhum token: em branco, não "evita"
+            if e not in com_tokens:
+                log[especialistas.index(e)] = np.nan
+        img = ax.imshow(log, cmap=cmap, norm=TwoSlopeNorm(0, -3, 3), aspect="auto")
+        ax.set_xticks(range(len(categorias)))
+        ax.set_xticklabels(categorias, rotation=60, ha="right", fontsize=8)
+        ax.set_title(f"camada {c}", loc="left", fontsize=10)
+        ax.grid(False)
+    eixos[0].set_yticks(range(len(especialistas)))
+    eixos[0].set_ylabel("especialista")
+    barra = fig.colorbar(img, ax=list(eixos), shrink=0.8, ticks=[-3, -1, 0, 1, 3])
+    barra.ax.set_yticklabels(["÷8", "÷2", "1", "×2", "×8"])
+    barra.set_label("lift (vs. acaso)")
+    titulo = "tipo de token" if coluna == "tipo" else "sigla_centro"
+    fig.suptitle(f"Preferência dos especialistas por {titulo}: {nome}", x=0.02, y=1.04,
+                 ha="left", color=TEXTO)
+    fig.savefig(os.path.join(out, f"{prefixo}_{nome}.png"))
+    plt.close(fig)
+
+
+def resumo(exps, bench, out):
     linhas = ["| Experimento | Parâmetros totais | Ativos/token | Val loss | Perplexidade | BPB val "
               "| tokens/s | Memória (MiB) | Tempo (s) |",
               "|---|---|---|---|---|---|---|---|---|"]
-    for n in nomes:
-        p = os.path.join(results, n, "summary.json")
+    for n, pasta in exps.items():
+        p = os.path.join(pasta, "summary.json")
         if not os.path.exists(p):
             continue
         s = json.load(open(p))
         bpb = s.get("val_bpb_aprox")
-        ev = os.path.join(results, n, "eval_val.txt")
+        ev = os.path.join(pasta, "eval_val.txt")
         if os.path.exists(ev):   # BPB oficial do evaluate.py, se houver
             m = re.search(r"BPB:\s*([\d.]+)", open(ev).read())
             bpb = float(m.group(1)) if m else bpb
@@ -196,18 +272,29 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     estilo()
 
-    nomes = experimentos(args.results)
-    dados = {n: ler_log(os.path.join(args.results, n, "log.csv")) for n in nomes}
+    exps = experimentos(args.results)
+    print("experimentos:", {n: os.path.relpath(p, args.results) for n, p in exps.items()})
+    dados = {n: ler_log(os.path.join(p, "log.csv")) for n, p in exps.items()}
     for n, (treino, val) in dados.items():
         curva(n, treino, val, args.out)
     if len(dados) > 1:
         comparacao(dados, args.out)
 
-    bench = ler_benchmarks(os.path.join(args.results, "benchmark"))
+    bench = ler_benchmarks(args.results)
     if bench:
         benchmark(bench, args.out)
 
-    resumo(args.results, nomes, bench, args.out)
+    for n, pasta in exps.items():                       # análises do MoE
+        uso = os.path.join(pasta, "expert_usage.csv")
+        if os.path.exists(uso):
+            utilizacao(n, uso, args.out)
+        for arquivo, coluna, prefixo in [("tipos_token.csv", "tipo", "tipos"),
+                                         ("centros.csv", "sigla_centro", "centros")]:
+            caminho = os.path.join(pasta, "analise", arquivo)
+            if os.path.exists(caminho):
+                mapa_lift(n, caminho, coluna, prefixo, args.out)
+
+    resumo(exps, bench, args.out)
     print("figuras em:", args.out, "->", sorted(os.listdir(args.out)))
 
 

@@ -3,3 +3,4 @@ data/
 runs/
 *.bin
 __pycache__/
+.venv/
