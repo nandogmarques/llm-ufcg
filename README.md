@@ -162,8 +162,8 @@ qualquer alteração, por menor que seja, produz um hash completamente diferente
 | Modelo | Arquivo | SHA-256 |
 |---|---|---|
 | Vanilla (treino 1) | `checkpoints/vanilla/final.pt` | `af0f550a52bfa4f3fe3309beb59d44592e8e8c8489eee33f5bfe06b929398d2d` |
-| MoE, mesmos parâmetros ativos (treino 2) | `checkpoints/moe_ativos/final.pt` | — |
-| MoE, mesmos parâmetros totais (treino 3) | `checkpoints/moe_totais/final.pt` | — |
+| MoE, mesmos parâmetros ativos (treino 2) | `checkpoints/moe_ativos/final.pt` | 7ba8bc669b53e2883e24d3c254ba4280ce37afdcab6596ab79541da7c2030e5b  |
+| MoE, mesmos parâmetros totais (treino 3) | `checkpoints/moe_totais/final.pt` | 4bdd9ee6b09e95f49196b969ec478751117e9b4f6e999cc4dace4a7e7080afc5  |
 | Modificação (treino 4) | — | — |
 
 Para conferir um checkpoint:
