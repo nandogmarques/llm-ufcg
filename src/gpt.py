@@ -14,6 +14,10 @@ GPT_CONFIG = {
     "num_experts": 0,          # número de especialistas por camada
     "num_experts_per_tok": 2,  # k do roteamento top-k
     "moe_hidden_dim": 1024,    # dimensão oculta de cada especialista
+    # Modificação (treino 4): estilo Llama
+    "norm": "layernorm",       # "layernorm" (vanilla) ou "rmsnorm"
+    "ffn": "gelu",             # "gelu" (vanilla) ou "swiglu"
+    "ffn_hidden_dim": None,    # None -> 4 * emb_dim; no SwiGLU usamos 684 (~2/3 de 1024)
 }
 
 #####################################
@@ -134,6 +138,56 @@ class FeedForward(nn.Module):
 
 
 #####################################
+# Modificação (treino 4): RMSNorm + SwiGLU (ch05/07_gpt_to_llama do livro)
+#####################################
+class RMSNorm(nn.Module):
+    """Normaliza só pela raiz da média dos quadrados (sem subtrair a média e sem shift).
+    Zhang & Sennrich (2019): mais simples que a LayerNorm, com qualidade comparável."""
+    def __init__(self, emb_dim, eps=1e-5):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(emb_dim))
+
+    def forward(self, x):
+        means = x.pow(2).mean(dim=-1, keepdim=True)
+        x_normed = x * torch.rsqrt(means + self.eps)
+        return (x_normed * self.weight).to(dtype=x.dtype)
+
+
+class SiLU(nn.Module):
+    def forward(self, x):
+        return x * torch.sigmoid(x)
+
+
+class SwiGLUFeedForward(nn.Module):
+    """FFN com porta (Shazeer, 2020): fc3( SiLU(fc1(x)) * fc2(x) ), sem bias, como no Llama.
+    Tem três matrizes em vez de duas; por isso a dimensão oculta é ~2/3 da do FFN do vanilla,
+    para manter o número de parâmetros."""
+    def __init__(self, cfg, hidden_dim=None):
+        super().__init__()
+        hidden_dim = hidden_dim or cfg.get("ffn_hidden_dim") or 4 * cfg["emb_dim"]
+        self.fc1 = nn.Linear(cfg["emb_dim"], hidden_dim, bias=False)   # caminho principal
+        self.fc2 = nn.Linear(cfg["emb_dim"], hidden_dim, bias=False)   # porta
+        self.fc3 = nn.Linear(hidden_dim, cfg["emb_dim"], bias=False)
+        self.silu = SiLU()
+
+    def forward(self, x):
+        return self.fc3(self.silu(self.fc1(x)) * self.fc2(x))
+
+
+def make_norm(cfg):
+    return RMSNorm(cfg["emb_dim"]) if cfg.get("norm") == "rmsnorm" else LayerNorm(cfg["emb_dim"])
+
+
+def make_ff(cfg):
+    if cfg.get("num_experts", 0) > 0:
+        return MoEFeedForward(cfg)
+    if cfg.get("ffn") == "swiglu":
+        return SwiGLUFeedForward(cfg)
+    return FeedForward(cfg)
+
+
+#####################################
 # Mixture of Experts (semana 2)
 #####################################
 class MoEFeedForward(nn.Module):
@@ -200,9 +254,9 @@ class TransformerBlock(nn.Module):
             dropout=cfg["drop_rate"],
             qkv_bias=cfg["qkv_bias"],
             use_flash=cfg.get("use_flash", True))
-        self.ff = MoEFeedForward(cfg) if cfg.get("num_experts", 0) > 0 else FeedForward(cfg)
-        self.norm1 = LayerNorm(cfg["emb_dim"])
-        self.norm2 = LayerNorm(cfg["emb_dim"])
+        self.ff = make_ff(cfg)          # FFN denso (vanilla), SwiGLU (treino 4) ou MoE (treinos 2 e 3)
+        self.norm1 = make_norm(cfg)     # LayerNorm (vanilla) ou RMSNorm (treino 4)
+        self.norm2 = make_norm(cfg)
         self.drop_shortcut = nn.Dropout(cfg["drop_rate"])
 
     def forward(self, x):
@@ -233,7 +287,7 @@ class GPTModel(nn.Module):
         self.trf_blocks = nn.Sequential(
             *[TransformerBlock(cfg) for _ in range(cfg["n_layers"])])
 
-        self.final_norm = LayerNorm(cfg["emb_dim"])
+        self.final_norm = make_norm(cfg)
         self.out_head = nn.Linear(cfg["emb_dim"], cfg["vocab_size"], bias=False)
 
     def forward(self, in_idx):
@@ -380,6 +434,31 @@ def main():
     um.experts[0].load_state_dict(denso.state_dict())
     with torch.no_grad():
         print("MoE com 1 especialista == FFN denso:", torch.allclose(um(h), denso(h), atol=1e-6))
+
+    # ---------------- Testes da modificação (RMSNorm + SwiGLU) ----------------
+    print("\n--- RMSNorm + SwiGLU ---")
+    cfg_mod = dict(GPT_CONFIG, norm="rmsnorm", ffn="swiglu", ffn_hidden_dim=684)
+    torch.manual_seed(123)
+    mod = GPTModel(cfg_mod).eval()
+    total_mod, _ = count_params(mod)
+    total_van, _ = count_params(GPTModel(GPT_CONFIG))
+    print(f"parâmetros: {total_mod:,} (vanilla {total_van:,}, diferença {total_mod - total_van:+,})")
+    print("normalizações são RMSNorm:", isinstance(mod.final_norm, RMSNorm),
+          "| FFN é SwiGLU:", isinstance(mod.trf_blocks[0].ff, SwiGLUFeedForward))
+    with torch.no_grad():
+        saida = mod(x)
+        causal = torch.allclose(saida[:, :-1], mod(x2)[:, :-1], atol=1e-5)
+    print("shape da saída:", tuple(saida.shape), "| máscara causal OK:", causal)
+
+    # RMSNorm (peso = 1): a saída tem raiz da média dos quadrados = 1 em cada posição
+    rms = RMSNorm(GPT_CONFIG["emb_dim"])(h * 5 + 3)
+    print("RMSNorm -> RMS de cada vetor ≈ 1:", torch.allclose(rms.pow(2).mean(-1).sqrt(), torch.ones(rms.shape[:-1]), atol=1e-3))
+
+    # SwiGLU confere com a fórmula fc3( SiLU(fc1 x) * fc2 x )
+    ff = mod.trf_blocks[0].ff
+    with torch.no_grad():
+        manual = ff.fc3(torch.nn.functional.silu(ff.fc1(h)) * ff.fc2(h))
+        print("SwiGLU == fórmula:", torch.allclose(ff(h), manual, atol=1e-6))
 
 
 if __name__ == "__main__":
