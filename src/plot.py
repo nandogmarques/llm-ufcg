@@ -110,19 +110,37 @@ def curva(nome, treino, val, out):
 
 def comparacao(dados, out):
     fig, ax = plt.subplots(figsize=(6.5, 3.6))
+    finais = []
     for i, (nome, (_, val)) in enumerate(dados.items()):
         if not val:
             continue
         cor = CORES[i % len(CORES)]
         ax.plot(*zip(*val), "o-", color=cor, linewidth=2, markersize=5,
                 markeredgecolor="white", markeredgewidth=1.5, label=nome)
-        x, y = val[-1]
-        rotulo_final(ax, x, y, f"{nome} ({y:.3f})", cor)
+        finais.append((val[-1][1], val[-1][0], nome, cor))
+
+    x0, x1 = ax.get_xlim()
+    ax.set_xlim(x0, x1 + 0.30 * (x1 - x0))   # espaço à direita para os rótulos
+    # Rótulos no fim das linhas, afastados verticalmente quando os valores finais são próximos
+    y_min, y_max = ax.get_ylim()
+    folga = 0.06 * (y_max - y_min)
+    finais.sort()
+    posicoes = []
+    for y, _, _, _ in finais:
+        posicoes.append(max(y, posicoes[-1] + folga) if posicoes else y)
+    excesso = posicoes[-1] - finais[-1][0] if finais else 0
+    posicoes = [p - excesso / 2 for p in posicoes]          # recentra o bloco de rótulos
+    for (y, x, nome, cor), y_rot in zip(finais, posicoes):
+        ax.plot([x], [y], "o", color=cor, markersize=4)
+        dx = 0.02 * (ax.get_xlim()[1] - ax.get_xlim()[0])
+        ax.annotate(f"{nome} ({y:.3f})", (x, y), xytext=(x + dx, y_rot), textcoords="data",
+                    va="center", fontsize=9, color=TEXTO,
+                    xycoords="data", annotation_clip=False,
+                    bbox=dict(boxstyle="square,pad=0", fc="none", ec="none"))
     ax.set_xlabel("tokens vistos (milhões)")
     ax.set_ylabel("loss de validação")
     ax.set_title("Loss de validação por experimento (mesmo orçamento de tokens)", loc="left")
     ax.legend(loc="upper right")
-    ax.margins(x=0.18)   # espaço para os rótulos no fim das linhas
     fig.savefig(os.path.join(out, "comparacao_val.png"))
     plt.close(fig)
 
@@ -232,7 +250,7 @@ def mapa_lift(nome, caminho, coluna, prefixo, out):
 
 def resumo(exps, bench, out):
     linhas = ["| Experimento | Parâmetros totais | Ativos/token | Val loss | Perplexidade | BPB val "
-              "| tokens/s | Memória (MiB) | Tempo (s) |",
+              "| tokens/s (média do treino) | Memória (MiB) | Tempo (s) |",
               "|---|---|---|---|---|---|---|---|---|"]
     for n, pasta in exps.items():
         p = os.path.join(pasta, "summary.json")
